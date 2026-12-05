@@ -427,7 +427,7 @@ footer a { color: var(--brand); text-decoration: none; }
 <header class="topbar">
   <a href="/" class="brand" id="brand-link">
     <span class="brand-mark">
-      <img id="brand-logo" src="logo.svg" alt="site logo" class="logo-svg" />
+      <img id="brand-logo" src="https://breadfish.linkest.org/Kernel.svg" alt="site logo" class="logo-svg" />
     </span>
     <span class="brand-name" id="brand-name">Backup</span>
   </a>
@@ -437,7 +437,7 @@ footer a { color: var(--brand); text-decoration: none; }
 
   <header class="hero">
     <div class="logo-mark">
-      <img id="hero-logo" src="logo.svg" alt="site logo" class="logo-svg hero-logo" />
+      <img id="hero-logo" src="https://breadfish.linkest.org/Kernel.svg" alt="site logo" class="logo-svg hero-logo" />
     </div>
     <h1 id="hero-title">Projects Backup</h1>
     <p class="subtitle" id="hero-subtitle">
@@ -501,9 +501,14 @@ footer a { color: var(--brand); text-decoration: none; }
 const SITE_CONFIG = {
   // Shown in the top bar and browser tab.
   siteName: "Projects Backup",
-  // Logo image URL used in the top bar and hero. Use a relative path
-  // (e.g. "logo.svg") or a full https:// URL.
-  logoUrl: "logo.svg",
+  // Logo image URL used in the top bar and hero. A hosted BreadFish Kernel
+  // mark on breadfish.linkest.org is provided for you by default, but it is
+  // NOT free for unrestricted use: it ships under CC BY-NC-SA 4.0 and carries
+  // no trademark license. You must comply with that license (non-commercial,
+  // share-alike, attribution). If you cannot comply, or want commercial /
+  // rebranded use, replace this URL with your own logo, or set "" to fall
+  // back to a text-only wordmark (no broken image).
+  logoUrl: "https://breadfish.linkest.org/Kernel.svg",
   // Recovery mailbox: the "Request Recovery" button mailto: target.
   recoveryEmail: "admin@example.com",
   // Public summary manifest path served from this origin (same origin).
@@ -564,7 +569,13 @@ function applyConfig() {
 
   ["brand-logo", "hero-logo"].forEach(id => {
     const img = document.getElementById(id);
-    if (img && SITE_CONFIG.logoUrl) img.src = SITE_CONFIG.logoUrl;
+    if (!img) return;
+    if (SITE_CONFIG.logoUrl) {
+      img.src = SITE_CONFIG.logoUrl;
+      img.style.display = "";
+    } else {
+      img.style.display = "none";
+    }
   });
 
   const recovery = document.getElementById("recovery-link");
