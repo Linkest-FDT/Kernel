@@ -116,7 +116,7 @@ name: Kernel Daily Backup
 on:
   schedule:
     - cron: "0 2 * * *"   # 02:00 UTC daily
-  workflow_dispatch:      # allow manual trigger for testing
+workflow_dispatch:      # allow manual trigger for testing
 
 permissions:
   contents: read
@@ -139,7 +139,7 @@ env:
   # Git commit identity used when pushing manifests. Optional secrets; fall back
   # to generic defaults so the workflow still runs if unset.
   COMMIT_NAME: ${{ secrets.BACKUP_COMMIT_NAME || 'kernel-bot' }}
-  COMMIT_EMAIL: ${{ secrets.BACKUP_COMMIT_EMAIL || 'kernel-bot@example.com' }}
+COMMIT_EMAIL: ${{ secrets.BACKUP_COMMIT_EMAIL || 'kernel-bot@example.com' }}
   PYTHON_VERSION: "3.12"
 
 jobs:
@@ -170,7 +170,7 @@ jobs:
           sudo mkdir -p -m 755 /etc/apt/keyrings
           curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | \
             sudo dd of=/etc/apt/keyrings/githubcli-archive-keyring.gpg
-          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
           echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | \
             sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
           sudo apt-get update
@@ -187,7 +187,7 @@ jobs:
       # scopes or org access here: whatever permission level you grant (admin,
       # repo, read-only, ...) is yours to choose. If a later step lacks a
       # required permission, it fails on its own with the real API error.
-      # -----------------------------------------------------------------------
+# -----------------------------------------------------------------------
       - name: Validate backup token (expired / revoked check only)
         env:
           BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
@@ -212,7 +212,7 @@ jobs:
                   stderr=subprocess.PIPE, text=True,
                   env={**os.environ, "GH_TOKEN": token})
               me = json.loads(who)
-              print(f"[token] authenticated as: {me.get('login')}")
+print(f"[token] authenticated as: {me.get('login')}")
           except subprocess.CalledProcessError as e:
               err = (e.stderr or "").strip()
               if "401" in err:
@@ -234,7 +234,7 @@ jobs:
           echo "generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
       # -----------------------------------------------------------------------
-      # Metadata backup via github-backup.
+# Metadata backup via github-backup.
       # NOTE: we deliberately do NOT pass --repositories here. Code (git) is cloned
       # in a later step per-repo so we can decide full-history vs shallow per repo.
       # Metadata below is always full.
@@ -251,7 +251,7 @@ jobs:
       #   --attachments      : download attachments from issues/PRs/discussions
       #
       # WHY THE WRAPPER: --all also triggers backup_account(), which pulls account
-      # social endpoints (starred / watched / followers / following). GitHub has
+# social endpoints (starred / watched / followers / following). GitHub has
       # deprecated /users/{user}/subscriptions (watched); it now returns an empty
       # body / HTTP 204, and github-backup 0.58.0 treats any non-200 as fatal.
       # These account-level lists are irrelevant to an org snapshot, so we replay
@@ -271,9 +271,15 @@ jobs:
           import github_backup.github_backup as gb
 
           # Replay the CLI argument parsing with the same flags we would pass.
+# github-backup uses -t/--token for classic PAT (ghp_...) and
+          # -f/--token-fine for fine-grained PAT (github_pat_...). Pick the
+          # flag by token prefix so either style authenticates correctly;
+          # do NOT mix the two.
+          token = os.environ["BACKUP_TOKEN"]
+          token_flag = "-f" if token.startswith("github_pat_") else "-t"
           argv = [
               os.environ["TARGET_ORG"],
-              "-t", os.environ["BACKUP_TOKEN"],
+              token_flag, token,
               "-O", "-P",
               "--all", "--releases", "--assets", "--attachments",
               "-o", "./raw", "-l", "info",
@@ -288,7 +294,7 @@ jobs:
               )
 
           output_directory = os.path.realpath(args.output_directory)
-          if not os.path.isdir(output_directory):
+if not os.path.isdir(output_directory):
               gb.logger.info("Create output directory {0}".format(output_directory))
               gb.mkdir_p(output_directory)
 
@@ -309,8 +315,7 @@ jobs:
           # labels, hooks, milestones, releases + assets, wiki. This is the part
           # that matters and must not be skipped.
           gb.backup_repositories(args, output_directory, repositories)
-
-          # Account social endpoints (starred/watched/followers/following) are not
+# Account social endpoints (starred/watched/followers/following) are not
           # needed for an org snapshot. GitHub deprecated watched/subscriptions;
           # a 204/403 there must not abort the run.
           try:
@@ -330,7 +335,7 @@ jobs:
       #   - Full mirror clone when the repo's git history stays under
       #     GIT_FULL_MAX_MB (default 500 MB) -> recoverable to any commit.
       #   - If a full mirror would exceed the threshold, replace it with a
-      #     --depth 1 shallow snapshot (current code only, no history).
+#     --depth 1 shallow snapshot (current code only, no history).
       #   - Metadata (issues/PRs/discussions/releases/wiki) is unaffected and
       #     stays full in either case.
       # The PAT is passed to git via an http.extraHeader Authorization bearer so
@@ -351,7 +356,7 @@ jobs:
           max_mb = float(os.environ["GIT_FULL_MAX_MB"])
 
           # Authorization header reused for every git remote operation.
-          auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
           extra_header = f"Authorization: Basic {auth}"
 
           # Enumerate real repos via the GitHub API so we never clone helper
@@ -370,7 +375,7 @@ jobs:
                        if os.path.isdir(d) and os.path.basename(d) in repo_names]
 
           def git(*args, check=True):
-              return subprocess.run(
+return subprocess.run(
                   ["git", "-c", f"http.extraHeader={extra_header}", *args],
                   capture_output=True, text=True, check=check)
 
@@ -393,7 +398,7 @@ jobs:
                   total = 0
                   for root_, _, files in os.walk(p):
                       for f in files:
-                          try:
+try:
                               total += os.path.getsize(os.path.join(root_, f))
                           except OSError:
                               pass
@@ -414,7 +419,7 @@ jobs:
                   shutil.rmtree(git_dest)
               git("clone", "--depth", "1", url, git_dest)
               print(f"[git] {repo}: SHALLOW snapshot (depth=1, no history)")
-          PY
+PY
 
       # -----------------------------------------------------------------------
       # Repository settings snapshot.
@@ -430,7 +435,7 @@ jobs:
       #   deploy_keys.json    deploy keys (title, read_only, verified)
       #   collaborators.json  direct collaborators + permission level
       #   teams.json          team -> repository permission grants
-      #   actions_permissions.json  Actions workflow permissions / allowed actions
+#   actions_permissions.json  Actions workflow permissions / allowed actions
       #   variables.json      repository Actions variables (names + values)
       #   environments/<env>/secrets.json   env SECRET metadata (names only)
       #   environments/<env>/variables.json  env VARIABLES (names + values)
@@ -447,7 +452,7 @@ jobs:
         env:
           BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
           TARGET_ORG: ${{ env.TARGET_ORG }}
-        run: |
+run: |
           set -euo pipefail
           python3 - <<'PY'
           import os, json, subprocess, glob, urllib.parse
@@ -471,7 +476,7 @@ jobs:
           def api(path, dest_dir, fname, paginate=False):
               """GET a GitHub API path, save pretty JSON to dest_dir/fname.
               Returns True on success, False on any error (logged, non-fatal)."""
-              os.makedirs(dest_dir, exist_ok=True)
+os.makedirs(dest_dir, exist_ok=True)
               try:
                   if paginate:
                       out = subprocess.check_output(
@@ -492,7 +497,7 @@ jobs:
                   else:
                       out = subprocess.check_output(
                           ["gh", "api", path],
-                          stderr=subprocess.DEVNULL, text=True,
+stderr=subprocess.DEVNULL, text=True,
                           env={**os.environ, "GH_TOKEN": token})
                       data = json.loads(out)
                   with open(os.path.join(dest_dir, fname), "w", encoding="utf-8") as f:
@@ -513,8 +518,7 @@ jobs:
 
               # 1) Repository metadata (default branch, topics, flags, visibility).
               api(f"repos/{org}/{repo}", sdir, "repo.json")
-
-              # 2) Branches (with protected flag), then legacy per-branch protection.
+# 2) Branches (with protected flag), then legacy per-branch protection.
               if api(f"repos/{org}/{repo}/branches?per_page=100", sdir, "branches.json"):
                   try:
                       with open(os.path.join(sdir, "branches.json"), encoding="utf-8") as f:
@@ -531,7 +535,7 @@ jobs:
                       print(f"  [warn] {repo}: could not read branch protection: {e}")
 
               # 3) Repository rulesets (modern branch/tag protection, incl. org-inherited).
-              api(f"repos/{org}/{repo}/rulesets?per_page=100", sdir, "rulesets.json")
+api(f"repos/{org}/{repo}/rulesets?per_page=100", sdir, "rulesets.json")
 
               # 4) Deployment environments + protection rules.
               if api(f"repos/{org}/{repo}/environments?per_page=100", sdir, "environments.json"):
@@ -547,7 +551,7 @@ jobs:
                           eq = urllib.parse.quote(ename, safe="")
                           api(f"repos/{org}/{repo}/environments/{eq}",
                               os.path.join(sdir, "environments", eq), "detail.json")
-                          # Secret metadata (names only; values never returned).
+# Secret metadata (names only; values never returned).
                           api(f"repos/{org}/{repo}/environments/{eq}/secrets?per_page=100",
                               os.path.join(sdir, "environments", eq), "secrets.json")
                           # Environment variables (names + values are readable).
@@ -563,7 +567,7 @@ jobs:
               api(f"repos/{org}/{repo}/keys?per_page=100", sdir, "deploy_keys.json")
 
               # 7) Direct collaborators + permission level (all roles, paginated).
-              api(f"repos/{org}/{repo}/collaborators?per_page=100", sdir, "collaborators.json", paginate=True)
+api(f"repos/{org}/{repo}/collaborators?per_page=100", sdir, "collaborators.json", paginate=True)
 
               # 8) Teams granted access (org-owned repos).
               api(f"repos/{org}/{repo}/teams?per_page=100", sdir, "teams.json", paginate=True)
@@ -579,7 +583,7 @@ jobs:
           # Organization-level snapshot (separate _organization/ folder).
           # Best-effort; most org admin endpoints need owner/admin scope and
           # will 403 without it — that is logged and skipped, not fatal.
-          # -----------------------------------------------------------------
+# -----------------------------------------------------------------
           org_dir = os.path.join(root, "_organization")
           print(f"[settings] org-level {org}")
           api(f"orgs/{org}", org_dir, "org.json")
@@ -601,7 +605,7 @@ jobs:
           set -euo pipefail
           mkdir -p ./packages
           python3 - <<'PY'
-          import os, json, glob, tarfile
+import os, json, glob, tarfile
 
           src_root = "./raw/repositories"
           if not os.path.isdir(src_root):
@@ -622,7 +626,7 @@ jobs:
               # detect git mode: shallow clone carries a shallow marker
               git_dir = os.path.join(repo_dir, "repository")
               shallow = (os.path.exists(os.path.join(git_dir, ".git", "shallow"))
-                         or os.path.exists(os.path.join(git_dir, "shallow")))
+or os.path.exists(os.path.join(git_dir, "shallow")))
               git_mode = "shallow" if shallow else "full"
               # _organization/ holds org-level settings, not a code repository.
               kind = "org_settings" if repo == "_organization" else "repo"
@@ -642,7 +646,7 @@ jobs:
           print(f"repo_total={repo_total}")
           PY
           echo "repos_json=$(cat ./repos.json)" >> "$GITHUB_OUTPUT"
-          echo "repo_total=$(python3 -c 'import json;print(sum(1 for r in json.load(open("./repos.json")) if r.get("kind")=="repo"))')" >> "$GITHUB_OUTPUT"
+echo "repo_total=$(python3 -c 'import json;print(sum(1 for r in json.load(open("./repos.json")) if r.get("kind")=="repo"))')" >> "$GITHUB_OUTPUT"
           ls -lh ./packages
 
       # Guard: abort the release/manifest steps if nothing was packaged.
@@ -662,7 +666,7 @@ jobs:
       # manifest FIRST (giving the Backup repo its first commit / non-empty
       # state), and only then create the Release and upload the tar.gz assets.
       # -----------------------------------------------------------------------
-      - name: Build internal manifest (private Backup repo)
+- name: Build internal manifest (private Backup repo)
         env:
           TS_TAG: ${{ steps.stamp.outputs.tag }}
           GEN_AT: ${{ steps.stamp.outputs.generated_at }}
@@ -689,7 +693,7 @@ jobs:
 
           manifest = {
               "schema_version": 1,
-              "generated_at": gen_at,
+"generated_at": gen_at,
               "schedule": {
                   "frequency": "daily",
                   "cron": "0 2 * * *",
@@ -715,7 +719,7 @@ jobs:
                 stderr=subprocess.DEVNULL, text=True)
             old = json.loads(out)
             manifest["history"] = old.get("history", [])
-          except Exception:
+except Exception:
             pass
 
           # Prepend current run, keep newest `retention` entries.
@@ -737,7 +741,7 @@ jobs:
               json.dump(manifest, f, ensure_ascii=False, indent=2)
           print("=== internal manifest ===")
           print(json.dumps(manifest, ensure_ascii=False, indent=2))
-          PY
+PY
 
       - name: Build public summary manifest (Website repo)
         env:
@@ -766,7 +770,7 @@ jobs:
           summary = {
               "schema_version": 1,
               "generated_at": gen_at,
-              "schedule": {
+"schedule": {
                   "frequency": "daily",
                   "cron": "0 2 * * *",
                   "interval_hours": 24
@@ -794,7 +798,7 @@ jobs:
           summary["history_tail"].insert(0, {
               "versionId": tag,
               "finished_at": gen_at,
-              "status": "success"
+"status": "success"
           })
           summary["history_tail"] = summary["history_tail"][:retention]
 
@@ -815,7 +819,7 @@ jobs:
           PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
           COMMIT_NAME: ${{ env.COMMIT_NAME }}
           COMMIT_EMAIL: ${{ env.COMMIT_EMAIL }}
-          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
         run: |
           set -euo pipefail
           git config --global user.name "$COMMIT_NAME"
@@ -835,7 +839,7 @@ jobs:
           cp "$GITHUB_WORKSPACE/private-manifest/manifest.json" ./manifest.json
           git add manifest.json
           git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
-          git push -u origin HEAD
+git push -u origin HEAD
           cd -
 
       # Backup repo now has its first commit (non-empty), so Release creation
@@ -857,7 +861,7 @@ jobs:
             ./packages/*.tar.gz
 
       # Re-commit the internal manifest into the Backup repo's own git history
-      # after the Release exists, so the manifest lives in the repo history too
+# after the Release exists, so the manifest lives in the repo history too
       # and you can inspect whether every run actually committed and pushed
       # (not just whether a Release was created).
       - name: Commit internal manifest into Backup repo history
@@ -879,7 +883,7 @@ jobs:
             git checkout -b main
           fi
           cp "$GITHUB_WORKSPACE/private-manifest/manifest.json" ./manifest.json
-          git add manifest.json
+git add manifest.json
           git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
           git push -u origin HEAD
           cd -
@@ -903,7 +907,7 @@ jobs:
             git checkout -b main
           fi
           cp "$GITHUB_WORKSPACE/public-manifest/manifest.json" ./manifest.json
-          git add manifest.json
+git add manifest.json
           git commit -m "chore(manifest): public summary ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
           git push -u origin HEAD
           cd -
@@ -929,8 +933,7 @@ jobs:
           except (ValueError, TypeError):
               print(f"[retention] '{raw}' is not a positive integer; falling back to 3.")
               retention = 3
-
-          # gh release list --json does not expose createdAt on every gh version,
+# gh release list --json does not expose createdAt on every gh version,
           # so read releases straight from the REST API (created_at, tag_name).
           data = subprocess.check_output(
               ["gh", "api", f"repos/{owner}/{repo}/releases?per_page=100"],
