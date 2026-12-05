@@ -1,7 +1,14 @@
 # Kernel — GitHub Organization Disaster Backup
 
+![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)
+![Maintained by Linkest Foundation](https://img.shields.io/badge/Maintained%20by-Linkest%20Foundation-purple)
+![Status: Production Ready](https://img.shields.io/badge/Status-Production-brightgreen)
+[![Production Instance](https://img.shields.io/badge/Live%20Demo-kernel.linkest.org-orange)](https://kernel.linkest.org)
+
 Copyright (c) CrCLARE Studio
+
 Maintained by Linkest Foundation
+
 SPDX-License-Identifier: MIT
 
 Licensed under the MIT License. See the LICENSE file at the repository root
