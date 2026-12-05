@@ -1,0 +1,952 @@
+# =============================================================================
+# Kernel — GitHub Organization Disaster Backup
+#
+# Copyright (c) CrCLARE Studio
+# Maintained by Linkest Foundation
+# SPDX-License-Identifier: MIT
+#
+# Licensed under the MIT License. See the LICENSE file at the repository root
+# for the full permission notice and disclaimer.
+#
+# This file: the daily backup Action workflow.
+# -----------------------------------------------------------------------------
+# WHAT THIS WORKFLOW DOES
+#
+# Runs daily at 02:00 UTC (or on manual dispatch). Fully enumerates every
+# repository in the source organization (public + private), backs up code AND
+# metadata (issues, PRs, discussions, releases + assets, wiki, labels,
+# milestones, attachments, repository settings, branch protection, rulesets,
+# environments, webhooks, deploy keys, collaborators, teams, Actions
+# permissions, org-level settings), then produces:
+#   1. One GitHub Release per run (tag v<UTC timestamp>) with one .tar.gz per repo
+#   2. Private internal manifest.json pushed to the private Backup repo
+#   3. Public summary manifest.json pushed to the public Website repo
+#   4. Retention: keep the latest N releases, delete older ones
+#
+# Git strategy (per repo, automatic):
+#   - Full mirror clone kept when history <= GIT_FULL_MAX_MB (default 500 MB,
+#     override via repo variable GIT_FULL_MAX_MB).
+#   - If history exceeds the threshold, fall back to a --depth 1 shallow snapshot
+#     (current code only, no history). Metadata (issues/PRs/discussions/releases/
+#     wiki) is ALWAYS backed up in full regardless of git mode.
+#   - Each repo entry in the internal manifest carries git_mode: "full" | "shallow".
+#
+# -----------------------------------------------------------------------------
+# SETUP — put this file at .github/workflows/backup.yml in your workflow repo
+# (a public Automation repo, or the public Website repo if you skip Automation).
+#
+# Required repository SECRETS (Settings → Secrets and variables → Actions →
+# Repository secrets):
+#
+#   BACKUP_TOKEN         (required) A personal access token. Either a classic
+#                        PAT (ghp_...) or a fine-grained PAT (github_pat_...);
+#                        do NOT mix the two styles. The preflight only checks
+#                        that the token still authenticates (401 = expired /
+#                        revoked / malformed); scope and permission level are
+#                        yours to choose — grant whatever can read the source
+#                        org and write the destination repos.
+#                        Minimum practical scope: read contents/issues/PRs/
+#                        discussions/releases/wiki on the source org; write
+#                        contents + releases on the destination repos. Org
+#                        admin endpoints (org webhooks, teams, rulesets, org
+#                        secrets/variables) need owner/admin scope and will
+#                        403-skip without it (non-fatal).
+#
+#   BACKUP_TARGET_ORG    (required) The source organization to enumerate and
+#                        back up. Example: "MyOrg".
+#
+#   BACKUP_ORG           (required) The destination organization that holds
+#                        your Automation, Website and Backup repos. Keep it
+#                        isolated from the source org so a source-org outage does
+#                        not take the mirror down with it. Example: "MyOrg-Backup".
+#
+#   BACKUP_PRIVATE_REPO  (required) Private repo inside BACKUP_ORG that stores
+#                        the internal manifest and Release assets. Example:
+#                        "Backup".
+#
+#   BACKUP_PUBLIC_REPO   (required) Public repo inside BACKUP_ORG that stores
+#                        the public summary manifest (served by your status
+#                        page). Example: "Website".
+#
+#   BACKUP_RETENTION     (optional, default 3) Positive integer: maximum number
+#                        of Releases to keep. When unset, blank, or non-numeric,
+#                        falls back to 3.
+#
+#   BACKUP_COMMIT_NAME   (optional) Git author name used when pushing manifests.
+#                        Defaults to "kernel-bot" if unset.
+#
+#   BACKUP_COMMIT_EMAIL  (optional) Git author email used when pushing manifests.
+#                        Defaults to "kernel-bot@example.com" if unset.
+#
+# Optional repository VARIABLE (Settings → Secrets and variables → Actions →
+# Repository variables):
+#
+#   GIT_FULL_MAX_MB      (optional, default 500) Full-history size ceiling in
+#                        MB. Repos whose mirror clone exceeds this are
+#                        downgraded to --depth 1 shallow snapshots.
+#
+# -----------------------------------------------------------------------------
+# REPO LAYOUT EXPECTED (recommended: three repos, split by purpose)
+#
+#   BACKUP_ORG/
+#     ├── Automation  (public)  — runs this workflow; holds backup.yml + secrets
+#     ├── Website     (public)  — public summary manifest.json (status page)
+#     └── Backup      (private) — internal manifest.json + Release assets
+#
+# The workflow repo must be public, or Actions minutes may be limited: private
+# repos have stricter Actions minutes quotas. If you do not want a separate
+# Automation repo, put this workflow in the public Website repo instead. Do not
+# run it from the private Backup repo.
+#
+# -----------------------------------------------------------------------------
+# QUICK START
+#
+# 1. Create BACKUP_ORG with three repos: Automation (public), Website (public),
+#    Backup (private). Skipping Automation? Use Website as the workflow repo.
+# 2. Drop this file at .github/workflows/backup.yml in your workflow repo
+#    (Automation, or Website if you skipped Automation).
+# 3. Add the required secrets above under Settings → Secrets and variables →
+#    Actions → Repository secrets of that workflow repo.
+# 4. Trigger the workflow manually (workflow_dispatch) to verify; the daily
+#    02:00 UTC schedule then takes over.
+# =============================================================================
+
+name: Kernel Daily Backup
+
+on:
+  schedule:
+    - cron: "0 2 * * *"   # 02:00 UTC daily
+  workflow_dispatch:      # allow manual trigger for testing
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kernel-backup
+  cancel-in-progress: false
+
+env:
+  # Source org to enumerate and back up (secret BACKUP_TARGET_ORG, required).
+  TARGET_ORG: ${{ secrets.BACKUP_TARGET_ORG }}
+  # Destination org holding the Automation + Website + Backup repos (secret BACKUP_ORG, required).
+  DEST_ORG: ${{ secrets.BACKUP_ORG }}
+  # Private repo for internal manifest + Release assets (secret BACKUP_PRIVATE_REPO, required).
+  PRIVATE_REPO: ${{ secrets.BACKUP_PRIVATE_REPO }}
+  # Public repo for summary manifest (secret BACKUP_PUBLIC_REPO, required).
+  PUBLIC_REPO: ${{ secrets.BACKUP_PUBLIC_REPO }}
+  # Max releases to keep. Secret BACKUP_RETENTION; default 3 when unset/invalid.
+  RETENTION: ${{ secrets.BACKUP_RETENTION || '3' }}
+  # Git commit identity used when pushing manifests. Optional secrets; fall back
+  # to generic defaults so the workflow still runs if unset.
+  COMMIT_NAME: ${{ secrets.BACKUP_COMMIT_NAME || 'kernel-bot' }}
+  COMMIT_EMAIL: ${{ secrets.BACKUP_COMMIT_EMAIL || 'kernel-bot@example.com' }}
+  PYTHON_VERSION: "3.12"
+
+jobs:
+  backup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    # Surface a clear failure marker so alerting can react on failure.
+    outputs:
+      repo_total: ${{ steps.pack.outputs.repo_total }}
+      snapshot_tag: ${{ steps.stamp.outputs.tag }}
+    steps:
+      - name: Checkout workflow repo (for scripts)
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.PYTHON_VERSION }}
+
+      - name: Install github-backup tool
+        run: |
+          pip install --upgrade pip
+          # Pin to a known release; CLI flags used below are valid in 0.58.x.
+          pip install "github-backup==0.58.0"
+
+      - name: Install GitHub CLI
+        run: |
+          sudo mkdir -p -m 755 /etc/apt/keyrings
+          curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg | \
+            sudo dd of=/etc/apt/keyrings/githubcli-archive-keyring.gpg
+          sudo chmod go+r /etc/apt/keyrings/githubcli-archive-keyring.gpg
+          echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main" | \
+            sudo tee /etc/apt/sources.list.d/github-cli.list > /dev/null
+          sudo apt-get update
+          sudo apt-get install -y gh
+
+      - name: Authenticate gh CLI with backup PAT
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: echo "${BACKUP_TOKEN}" | gh auth login --with-token
+
+      # -----------------------------------------------------------------------
+      # Token validity preflight. ONLY checks that the token still authenticates
+      # (401 = expired / revoked / malformed). We deliberately do NOT verify
+      # scopes or org access here: whatever permission level you grant (admin,
+      # repo, read-only, ...) is yours to choose. If a later step lacks a
+      # required permission, it fails on its own with the real API error.
+      # -----------------------------------------------------------------------
+      - name: Validate backup token (expired / revoked check only)
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, subprocess, sys
+
+          token = os.environ["BACKUP_TOKEN"]
+
+          if not token:
+              print("::error::BACKUP_TOKEN secret is empty. Set a valid PAT in repo Secrets.")
+              sys.exit(1)
+
+          # Who am I? A 401 means the token is expired, revoked, or malformed.
+          # We do not inspect scopes or org access; those are the operator's
+          # choice and any real permission gap surfaces later at the step that
+          # needs it.
+          try:
+              who = subprocess.check_output(
+                  ["gh", "api", "user"],
+                  stderr=subprocess.PIPE, text=True,
+                  env={**os.environ, "GH_TOKEN": token})
+              me = json.loads(who)
+              print(f"[token] authenticated as: {me.get('login')}")
+          except subprocess.CalledProcessError as e:
+              err = (e.stderr or "").strip()
+              if "401" in err:
+                  print("::error::BACKUP_TOKEN is invalid or expired (401 Unauthorized). "
+                        "The token may have been revoked, expired, or copied incorrectly. "
+                        "Generate a fresh token and update the BACKUP_TOKEN secret.")
+              else:
+                  print(f"::error::BACKUP_TOKEN auth check failed: {err}")
+              sys.exit(1)
+
+          print("[token] preflight OK (authentication only; scopes not checked)")
+          PY
+
+      - name: Snapshot timestamp
+        id: stamp
+        run: |
+          TS="$(date -u +%Y%m%dT%H%M%SZ)"
+          echo "tag=v${TS}" >> "$GITHUB_OUTPUT"
+          echo "generated_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      # -----------------------------------------------------------------------
+      # Metadata backup via github-backup.
+      # NOTE: we deliberately do NOT pass --repositories here. Code (git) is cloned
+      # in a later step per-repo so we can decide full-history vs shallow per repo.
+      # Metadata below is always full.
+      #
+      # Flag reference (github-backup 0.58.0):
+      #   -t / --token        : classic PAT (ghp_...)  <- used here
+      #   -f / --token-fine   : fine-grained PAT (github_pat_...); do NOT mix with -t
+      #   -O / --organization: target is an organization
+      #   -P / --private     : include private repos (requires PAT)
+      #   --all              : issues, comments, events, pulls, reviews, commits,
+      #                        labels, milestones, discussions, wiki
+      #   --releases         : release information (REQUIRED for --assets)
+      #   --assets           : download release assets/binaries (needs --releases)
+      #   --attachments      : download attachments from issues/PRs/discussions
+      #
+      # WHY THE WRAPPER: --all also triggers backup_account(), which pulls account
+      # social endpoints (starred / watched / followers / following). GitHub has
+      # deprecated /users/{user}/subscriptions (watched); it now returns an empty
+      # body / HTTP 204, and github-backup 0.58.0 treats any non-200 as fatal.
+      # These account-level lists are irrelevant to an org snapshot, so we replay
+      # the CLI flow ourselves: repo metadata (issues/PRs/labels/hooks/milestones/
+      # releases/assets/wiki) still runs in full, and only backup_account() is
+      # wrapped in try/except so a 204/403 from a deprecated endpoint is skipped.
+      # -----------------------------------------------------------------------
+      - name: Run full organization metadata backup
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./raw
+          python3 - <<'PY'
+          import os, sys, logging
+          import github_backup.github_backup as gb
+
+          # Replay the CLI argument parsing with the same flags we would pass.
+          argv = [
+              os.environ["TARGET_ORG"],
+              "-t", os.environ["BACKUP_TOKEN"],
+              "-O", "-P",
+              "--all", "--releases", "--assets", "--attachments",
+              "-o", "./raw", "-l", "info",
+          ]
+          args = gb.parse_args(argv)
+
+          # Mirror cli.py: auth warning, output dir, log level, lfs check.
+          if args.private and not gb.get_auth(args):
+              gb.logger.warning(
+                  "The --private flag has no effect without authentication. "
+                  "Use -t/--token, -f/--token-fine, or -u/--username to authenticate."
+              )
+
+          output_directory = os.path.realpath(args.output_directory)
+          if not os.path.isdir(output_directory):
+              gb.logger.info("Create output directory {0}".format(output_directory))
+              gb.mkdir_p(output_directory)
+
+          if args.lfs_clone:
+              gb.check_git_lfs_install()
+
+          if args.log_level:
+              log_level = logging.getLevelName(args.log_level.upper())
+              if isinstance(log_level, int):
+                  gb.logger.root.setLevel(log_level)
+
+          gb.logger.info("Backing up user {0} to {1}".format(args.user, output_directory))
+          authenticated_user = gb.get_authenticated_user(args)
+          repositories = gb.retrieve_repositories(args, authenticated_user)
+          repositories = gb.filter_repositories(args, repositories)
+
+          # Full repo metadata: issues, comments, events, pulls, reviews, commits,
+          # labels, hooks, milestones, releases + assets, wiki. This is the part
+          # that matters and must not be skipped.
+          gb.backup_repositories(args, output_directory, repositories)
+
+          # Account social endpoints (starred/watched/followers/following) are not
+          # needed for an org snapshot. GitHub deprecated watched/subscriptions;
+          # a 204/403 there must not abort the run.
+          try:
+              gb.backup_account(args, output_directory)
+          except Exception as e:
+              msg = str(e)
+              if "204" in msg or "403" in msg or "No Content" in msg:
+                  gb.logger.warning("Skipping account social data (deprecated/empty endpoint): %s", msg)
+              else:
+                  raise
+          PY
+          echo "--- raw tree (metadata) ---"
+          find ./raw -maxdepth 2 -type d | sort
+
+      # -----------------------------------------------------------------------
+      # Per-repo git strategy:
+      #   - Full mirror clone when the repo's git history stays under
+      #     GIT_FULL_MAX_MB (default 500 MB) -> recoverable to any commit.
+      #   - If a full mirror would exceed the threshold, replace it with a
+      #     --depth 1 shallow snapshot (current code only, no history).
+      #   - Metadata (issues/PRs/discussions/releases/wiki) is unaffected and
+      #     stays full in either case.
+      # The PAT is passed to git via an http.extraHeader Authorization bearer so
+      # it never gets baked into the remote URL or .git/config.
+      # -----------------------------------------------------------------------
+      - name: Clone git per-repo (full history, shallow fallback if too large)
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+          GIT_FULL_MAX_MB: ${{ vars.GIT_FULL_MAX_MB || '500' }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, subprocess, shutil, glob, base64
+
+          token = os.environ["BACKUP_TOKEN"]
+          org = os.environ["TARGET_ORG"]
+          max_mb = float(os.environ["GIT_FULL_MAX_MB"])
+
+          # Authorization header reused for every git remote operation.
+          auth = base64.b64encode(f"x-access-token:{token}".encode()).decode()
+          extra_header = f"Authorization: Basic {auth}"
+
+          # Enumerate real repos via the GitHub API so we never clone helper
+          # folders (stars/, watchers/, etc.) that github-backup may create.
+          listing = subprocess.check_output(
+              ["gh", "api", f"orgs/{org}/repos?per_page=100&type=all",
+               "--jq", ".[].name"], text=True, env={**os.environ, "GH_TOKEN": token})
+          repo_names = {n.strip() for n in listing.splitlines() if n.strip()}
+
+          # github-backup places repos under ./raw/repositories/<repo>;
+          # fall back to ./raw directly if that layout differs.
+          root = "./raw/repositories"
+          if not os.path.isdir(root):
+              root = "./raw"
+          repo_dirs = [d for d in glob.glob(os.path.join(root, "*"))
+                       if os.path.isdir(d) and os.path.basename(d) in repo_names]
+
+          def git(*args, check=True):
+              return subprocess.run(
+                  ["git", "-c", f"http.extraHeader={extra_header}", *args],
+                  capture_output=True, text=True, check=check)
+
+          for repo_dir in repo_dirs:
+              repo = os.path.basename(repo_dir)
+              git_dest = os.path.join(repo_dir, "repository")
+              if os.path.exists(git_dest):
+                  continue
+              # Host-only URL; credentials travel via the extra header, not here.
+              url = f"https://github.com/{org}/{repo}.git"
+
+              # 1) Try a full mirror clone into a temp dir.
+              tmp = git_dest + ".tmp"
+              if os.path.exists(tmp):
+                  shutil.rmtree(tmp)
+              print(f"[git] {repo}: attempting full mirror clone ...")
+              ok = git("clone", "--mirror", url, tmp, check=False).returncode == 0
+
+              def dir_mb(p):
+                  total = 0
+                  for root_, _, files in os.walk(p):
+                      for f in files:
+                          try:
+                              total += os.path.getsize(os.path.join(root_, f))
+                          except OSError:
+                              pass
+                  return total / 1024 / 1024
+
+              # 2) Size check -> keep full, or fall back to shallow.
+              if ok:
+                  size_mb = dir_mb(tmp)
+                  if size_mb <= max_mb:
+                      os.rename(tmp, git_dest)
+                      print(f"[git] {repo}: FULL history kept ({size_mb:.2f} MB)")
+                      continue
+                  print(f"[git] {repo}: history {size_mb:.2f} MB exceeds {max_mb:.0f} MB -> shallow snapshot")
+                  shutil.rmtree(tmp)
+
+              # 3) Shallow fallback: current code only, no history.
+              if os.path.exists(git_dest):
+                  shutil.rmtree(git_dest)
+              git("clone", "--depth", "1", url, git_dest)
+              print(f"[git] {repo}: SHALLOW snapshot (depth=1, no history)")
+          PY
+
+      # -----------------------------------------------------------------------
+      # Repository settings snapshot.
+      # Pulls every publicly readable Settings-page surface into settings/ under
+      # each repo dir so it rides along in the per-repo tar.gz:
+      #   repo.json            repository metadata (default branch, description,
+      #                        topics, feature flags, visibility, homepage, ...)
+      #   branches.json        branch list (incl. protected flag)
+      #   branch_protection/<branch>.json  legacy per-branch protection rules
+      #   rulesets.json       repository rulesets (incl. inherited org rulesets)
+      #   environments.json   deployment environments + protection rules
+      #   webhooks.json       repository webhooks (URL, events, active, content_type)
+      #   deploy_keys.json    deploy keys (title, read_only, verified)
+      #   collaborators.json  direct collaborators + permission level
+      #   teams.json          team -> repository permission grants
+      #   actions_permissions.json  Actions workflow permissions / allowed actions
+      #   variables.json      repository Actions variables (names + values)
+      #   environments/<env>/secrets.json   env SECRET metadata (names only)
+      #   environments/<env>/variables.json  env VARIABLES (names + values)
+      #
+      # LIMITS (GitHub platform, not a script omission):
+      #   - Secret VALUES (repo/org/env secrets) are never returned by the API;
+      #     only names/metadata are captured. Secrets must be kept offline.
+      #   - Webhook secret values are never returned; only URL/events/active.
+      #
+      # Every endpoint is best-effort: a 404 (absent) or 403 (no permission)
+      # logs a note and continues; it never aborts the whole backup.
+      # -----------------------------------------------------------------------
+      - name: Snapshot repository settings (branch protection, rulesets, hooks, ...)
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import os, json, subprocess, glob, urllib.parse
+
+          token = os.environ["BACKUP_TOKEN"]
+          org = os.environ["TARGET_ORG"]
+
+          root = "./raw/repositories"
+          if not os.path.isdir(root):
+              root = "./raw"
+
+          # Resolve real repo names via the API so we only touch real repos.
+          listing = subprocess.check_output(
+              ["gh", "api", f"orgs/{org}/repos?per_page=100&type=all",
+               "--jq", ".[].name"], text=True,
+              env={**os.environ, "GH_TOKEN": token})
+          repo_names = {n.strip() for n in listing.splitlines() if n.strip()}
+          repo_dirs = [d for d in glob.glob(os.path.join(root, "*"))
+                       if os.path.isdir(d) and os.path.basename(d) in repo_names]
+
+          def api(path, dest_dir, fname, paginate=False):
+              """GET a GitHub API path, save pretty JSON to dest_dir/fname.
+              Returns True on success, False on any error (logged, non-fatal)."""
+              os.makedirs(dest_dir, exist_ok=True)
+              try:
+                  if paginate:
+                      out = subprocess.check_output(
+                          ["gh", "api", "--paginate", path],
+                          stderr=subprocess.DEVNULL, text=True,
+                          env={**os.environ, "GH_TOKEN": token})
+                      # --paginate concatenates JSON arrays; merge into one list.
+                      data = []
+                      for chunk in out.split("]["):
+                          chunk = chunk.strip()
+                          if not chunk:
+                              continue
+                          if not chunk.startswith("["):
+                              chunk = "[" + chunk
+                          if not chunk.endswith("]"):
+                              chunk = chunk + "]"
+                          data.extend(json.loads(chunk))
+                  else:
+                      out = subprocess.check_output(
+                          ["gh", "api", path],
+                          stderr=subprocess.DEVNULL, text=True,
+                          env={**os.environ, "GH_TOKEN": token})
+                      data = json.loads(out)
+                  with open(os.path.join(dest_dir, fname), "w", encoding="utf-8") as f:
+                      json.dump(data, f, ensure_ascii=False, indent=2)
+                  return True
+              except subprocess.CalledProcessError as e:
+                  # 404 = absent, 403 = no permission; both are expected, skip.
+                  print(f"  [skip] {path}: {e.returncode}")
+                  return False
+              except Exception as e:
+                  print(f"  [skip] {path}: {e}")
+                  return False
+
+          for repo_dir in sorted(repo_dirs):
+              repo = os.path.basename(repo_dir)
+              sdir = os.path.join(repo_dir, "settings")
+              print(f"[settings] {org}/{repo}")
+
+              # 1) Repository metadata (default branch, topics, flags, visibility).
+              api(f"repos/{org}/{repo}", sdir, "repo.json")
+
+              # 2) Branches (with protected flag), then legacy per-branch protection.
+              if api(f"repos/{org}/{repo}/branches?per_page=100", sdir, "branches.json"):
+                  try:
+                      with open(os.path.join(sdir, "branches.json"), encoding="utf-8") as f:
+                          branches = json.load(f)
+                      for br in branches:
+                          bname = br.get("name", "")
+                          if not bname:
+                              continue
+                          safe = bname.replace("/", "_")
+                          api(f"repos/{org}/{repo}/branches/{urllib.parse.quote(bname, safe='')}/protection",
+                              os.path.join(sdir, "branch_protection"),
+                              f"{safe}.json")
+                  except Exception as e:
+                      print(f"  [warn] {repo}: could not read branch protection: {e}")
+
+              # 3) Repository rulesets (modern branch/tag protection, incl. org-inherited).
+              api(f"repos/{org}/{repo}/rulesets?per_page=100", sdir, "rulesets.json")
+
+              # 4) Deployment environments + protection rules.
+              if api(f"repos/{org}/{repo}/environments?per_page=100", sdir, "environments.json"):
+                  # Pull each environment's full detail + branch policies + secrets/vars metadata.
+                  try:
+                      with open(os.path.join(sdir, "environments.json"), encoding="utf-8") as f:
+                          env_block = json.load(f)
+                      envs = env_block.get("environments", []) if isinstance(env_block, dict) else env_block
+                      for env_item in envs:
+                          ename = env_item.get("name", "")
+                          if not ename:
+                              continue
+                          eq = urllib.parse.quote(ename, safe="")
+                          api(f"repos/{org}/{repo}/environments/{eq}",
+                              os.path.join(sdir, "environments", eq), "detail.json")
+                          # Secret metadata (names only; values never returned).
+                          api(f"repos/{org}/{repo}/environments/{eq}/secrets?per_page=100",
+                              os.path.join(sdir, "environments", eq), "secrets.json")
+                          # Environment variables (names + values are readable).
+                          api(f"repos/{org}/{repo}/environments/{eq}/variables?per_page=100",
+                              os.path.join(sdir, "environments", eq), "variables.json")
+                  except Exception as e:
+                      print(f"  [warn] {repo}: could not expand environments: {e}")
+
+              # 5) Webhooks (URL/events/active; secret value never returned).
+              api(f"repos/{org}/{repo}/hooks?per_page=100", sdir, "webhooks.json")
+
+              # 6) Deploy keys.
+              api(f"repos/{org}/{repo}/keys?per_page=100", sdir, "deploy_keys.json")
+
+              # 7) Direct collaborators + permission level (all roles, paginated).
+              api(f"repos/{org}/{repo}/collaborators?per_page=100", sdir, "collaborators.json", paginate=True)
+
+              # 8) Teams granted access (org-owned repos).
+              api(f"repos/{org}/{repo}/teams?per_page=100", sdir, "teams.json", paginate=True)
+
+              # 9) Actions permissions / allowed actions settings.
+              api(f"repos/{org}/{repo}/actions/permissions", sdir, "actions_permissions.json")
+              api(f"repos/{org}/{repo}/actions/permissions/workflow", sdir, "actions_workflow_permissions.json")
+
+              # 10) Repository-level Actions variables (names + values).
+              api(f"repos/{org}/{repo}/actions/variables?per_page=100", sdir, "variables.json")
+
+          # -----------------------------------------------------------------
+          # Organization-level snapshot (separate _organization/ folder).
+          # Best-effort; most org admin endpoints need owner/admin scope and
+          # will 403 without it — that is logged and skipped, not fatal.
+          # -----------------------------------------------------------------
+          org_dir = os.path.join(root, "_organization")
+          print(f"[settings] org-level {org}")
+          api(f"orgs/{org}", org_dir, "org.json")
+          api(f"orgs/{org}/hooks?per_page=100", org_dir, "org_webhooks.json")
+          api(f"orgs/{org}/teams?per_page=100", org_dir, "teams.json", paginate=True)
+          api(f"orgs/{org}/rulesets?per_page=100", org_dir, "rulesets.json")
+          # Org Actions variables (names + values readable); secrets = names only.
+          api(f"orgs/{org}/actions/variables?per_page=100", org_dir, "variables.json")
+          api(f"orgs/{org}/actions/secrets?per_page=100", org_dir, "secrets.json")
+
+          print("--- settings snapshot done ---")
+          PY
+
+      - name: Package one tar.gz per repository
+        id: pack
+        env:
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+        run: |
+          set -euo pipefail
+          mkdir -p ./packages
+          python3 - <<'PY'
+          import os, json, glob, tarfile
+
+          src_root = "./raw/repositories"
+          if not os.path.isdir(src_root):
+              # github-backup may place repos directly under ./raw
+              src_root = "./raw"
+          repos = []
+          for repo_dir in sorted(glob.glob(os.path.join(src_root, "*"))):
+              if not os.path.isdir(repo_dir):
+                  continue
+              repo = os.path.basename(repo_dir)
+              safe = repo.replace("/", "_").replace(" ", "_")
+              asset = f"{safe}.tar.gz"
+              out = os.path.join("./packages", asset)
+              with tarfile.open(out, "w:gz") as tar:
+                  tar.add(repo_dir, arcname=repo)
+              size_bytes = os.path.getsize(out)
+              size_mb = round(size_bytes / 1024 / 1024, 2)
+              # detect git mode: shallow clone carries a shallow marker
+              git_dir = os.path.join(repo_dir, "repository")
+              shallow = (os.path.exists(os.path.join(git_dir, ".git", "shallow"))
+                         or os.path.exists(os.path.join(git_dir, "shallow")))
+              git_mode = "shallow" if shallow else "full"
+              # _organization/ holds org-level settings, not a code repository.
+              kind = "org_settings" if repo == "_organization" else "repo"
+              print(f"packed {repo} -> {asset} ({size_mb} MB, git={git_mode}, kind={kind})")
+              repos.append({
+                  "name": repo,
+                  "asset": asset,
+                  "size_mb": size_mb,
+                  "git_mode": git_mode,
+                  "kind": kind,
+              })
+
+          with open("./repos.json", "w", encoding="utf-8") as f:
+              json.dump(repos, f, ensure_ascii=False)
+          # repo_total counts actual code repositories only, not the org-settings bundle.
+          repo_total = sum(1 for r in repos if r.get("kind") == "repo")
+          print(f"repo_total={repo_total}")
+          PY
+          echo "repos_json=$(cat ./repos.json)" >> "$GITHUB_OUTPUT"
+          echo "repo_total=$(python3 -c 'import json;print(sum(1 for r in json.load(open("./repos.json")) if r.get("kind")=="repo"))')" >> "$GITHUB_OUTPUT"
+          ls -lh ./packages
+
+      # Guard: abort the release/manifest steps if nothing was packaged.
+      - name: Verify at least one repository was packaged
+        env:
+          REPO_TOTAL: ${{ steps.pack.outputs.repo_total }}
+        run: |
+          set -euo pipefail
+          if [ "${REPO_TOTAL}" -lt 1 ]; then
+            echo "::error::No repositories were packaged; aborting before publishing."
+            exit 1
+          fi
+
+      # -----------------------------------------------------------------------
+      # Order matters: GitHub refuses to create a Release (422 "Repository is
+      # empty") on a repo that has zero commits. So we must push the internal
+      # manifest FIRST (giving the Backup repo its first commit / non-empty
+      # state), and only then create the Release and upload the tar.gz assets.
+      # -----------------------------------------------------------------------
+      - name: Build internal manifest (private Backup repo)
+        env:
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          REPOS: ${{ steps.pack.outputs.repos_json }}
+          REPO_TOTAL: ${{ steps.pack.outputs.repo_total }}
+          RETENTION: ${{ env.RETENTION }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          tag = os.environ["TS_TAG"]
+          gen_at = os.environ["GEN_AT"]
+          repos = json.loads(os.environ["REPOS"])
+          # Retention from secret BACKUP_RETENTION; fall back to 3 if invalid.
+          raw = (os.environ.get("RETENTION") or "3").strip()
+          try:
+              retention = int(raw)
+              if retention < 1:
+                  raise ValueError
+          except (ValueError, TypeError):
+              retention = 3
+
+          manifest = {
+              "schema_version": 1,
+              "generated_at": gen_at,
+              "schedule": {
+                  "frequency": "daily",
+                  "cron": "0 2 * * *",
+                  "interval_hours": 24
+              },
+              "retention": retention,
+              "latest": {
+                  "versionId": tag,
+                  "release_tag": tag,
+                  "published_at": gen_at,
+                  "status": "success",
+                  "repositories": repos
+              },
+              "history": []
+          }
+
+          # Read existing history from Backup repo manifest (if present)
+          owner, repo = os.environ["DEST_ORG"], os.environ["PRIVATE_REPO"]
+          try:
+            out = subprocess.check_output(
+                ["gh", "api", f"repos/{owner}/{repo}/contents/manifest.json",
+                 "-H", "Accept: application/vnd.github.raw"],
+                stderr=subprocess.DEVNULL, text=True)
+            old = json.loads(out)
+            manifest["history"] = old.get("history", [])
+          except Exception:
+            pass
+
+          # Prepend current run, keep newest `retention` entries.
+          # NOTE: release_tag must be carried on every history entry so the
+          # Worker can locate the Release for an OLD snapshot independently of
+          # the current latest (versionId and release_tag may diverge later).
+          manifest["history"].insert(0, {
+              "versionId": tag,
+              "release_tag": tag,
+              "published_at": gen_at,
+              "status": "success",
+              "repo_total": len(repos),
+              "repositories": repos
+          })
+          manifest["history"] = manifest["history"][:retention]
+
+          os.makedirs("./private-manifest", exist_ok=True)
+          with open("./private-manifest/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, ensure_ascii=False, indent=2)
+          print("=== internal manifest ===")
+          print(json.dumps(manifest, ensure_ascii=False, indent=2))
+          PY
+
+      - name: Build public summary manifest (Website repo)
+        env:
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          REPO_TOTAL: ${{ steps.pack.outputs.repo_total }}
+          RETENTION: ${{ env.RETENTION }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PUBLIC_REPO: ${{ env.PUBLIC_REPO }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          tag = os.environ["TS_TAG"]
+          gen_at = os.environ["GEN_AT"]
+          repo_total = int(os.environ["REPO_TOTAL"])
+          # Retention from secret BACKUP_RETENTION; fall back to 3 if invalid.
+          raw = (os.environ.get("RETENTION") or "3").strip()
+          try:
+              retention = int(raw)
+              if retention < 1:
+                  raise ValueError
+          except (ValueError, TypeError):
+              retention = 3
+
+          summary = {
+              "schema_version": 1,
+              "generated_at": gen_at,
+              "schedule": {
+                  "frequency": "daily",
+                  "cron": "0 2 * * *",
+                  "interval_hours": 24
+              },
+              "backup": {
+                  "latest_at": gen_at,
+                  "repo_total": repo_total,
+                  "status": "success",
+                  "retention": retention
+              },
+              "history_tail": []
+          }
+
+          owner, repo = os.environ["DEST_ORG"], os.environ["PUBLIC_REPO"]
+          try:
+            out = subprocess.check_output(
+                ["gh", "api", f"repos/{owner}/{repo}/contents/manifest.json",
+                 "-H", "Accept: application/vnd.github.raw"],
+                stderr=subprocess.DEVNULL, text=True)
+            old = json.loads(out)
+            summary["history_tail"] = old.get("history_tail", [])
+          except Exception:
+            pass
+
+          summary["history_tail"].insert(0, {
+              "versionId": tag,
+              "finished_at": gen_at,
+              "status": "success"
+          })
+          summary["history_tail"] = summary["history_tail"][:retention]
+
+          os.makedirs("./public-manifest", exist_ok=True)
+          with open("./public-manifest/manifest.json", "w", encoding="utf-8") as f:
+              json.dump(summary, f, ensure_ascii=False, indent=2)
+          print("=== public summary ===")
+          print(json.dumps(summary, ensure_ascii=False, indent=2))
+          PY
+
+      # -----------------------------------------------------------------------
+      # Push manifests. Use gh's authenticated credential helper instead of
+      # embedding the token in the clone URL, so it never lands in .git/config.
+      # -----------------------------------------------------------------------
+      - name: Push internal manifest to Backup (private)
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          COMMIT_NAME: ${{ env.COMMIT_NAME }}
+          COMMIT_EMAIL: ${{ env.COMMIT_EMAIL }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "$COMMIT_NAME"
+          git config --global user.email "$COMMIT_EMAIL"
+          # Register gh as the git credential helper; no token in the URL.
+          gh auth setup-git
+          tmp="$(mktemp -d)"
+          # An empty (zero-commit) repo clones fine but has no branch yet;
+          # `git clone` still works, we just need to guarantee a first commit
+          # so the repo leaves the empty state (Release creation needs it).
+          git clone "https://github.com/${DEST_ORG}/${PRIVATE_REPO}.git" "$tmp" || true
+          cd "$tmp"
+          # If the clone produced an empty repo (no HEAD), seed a default branch.
+          if [ -z "$(git rev-parse --verify HEAD 2>/dev/null)" ]; then
+            git checkout -b main
+          fi
+          cp "$GITHUB_WORKSPACE/private-manifest/manifest.json" ./manifest.json
+          git add manifest.json
+          git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
+          git push -u origin HEAD
+          cd -
+
+      # Backup repo now has its first commit (non-empty), so Release creation
+      # is allowed. Create the Release and upload one tar.gz per repository.
+      - name: Create Release and upload per-repo assets
+        env:
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          TS_TAG: ${{ steps.stamp.outputs.tag }}
+          GEN_AT: ${{ steps.stamp.outputs.generated_at }}
+          TARGET_ORG: ${{ env.TARGET_ORG }}
+        run: |
+          set -euo pipefail
+          gh release create "${TS_TAG}" \
+            --repo "${DEST_ORG}/${PRIVATE_REPO}" \
+            --title "Kernel Backup ${TS_TAG}" \
+            --notes "Full organization snapshot of ${TARGET_ORG} at ${GEN_AT}. One tar.gz per repository (code + issues + PRs + discussions + releases + wiki)." \
+            ./packages/*.tar.gz
+
+      # Re-commit the internal manifest into the Backup repo's own git history
+      # after the Release exists, so the manifest lives in the repo history too
+      # and you can inspect whether every run actually committed and pushed
+      # (not just whether a Release was created).
+      - name: Commit internal manifest into Backup repo history
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          COMMIT_NAME: ${{ env.COMMIT_NAME }}
+          COMMIT_EMAIL: ${{ env.COMMIT_EMAIL }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "$COMMIT_NAME"
+          git config --global user.email "$COMMIT_EMAIL"
+          gh auth setup-git
+          tmp="$(mktemp -d)"
+          git clone "https://github.com/${DEST_ORG}/${PRIVATE_REPO}.git" "$tmp" || true
+          cd "$tmp"
+          if [ -z "$(git rev-parse --verify HEAD 2>/dev/null)" ]; then
+            git checkout -b main
+          fi
+          cp "$GITHUB_WORKSPACE/private-manifest/manifest.json" ./manifest.json
+          git add manifest.json
+          git commit -m "chore(manifest): internal snapshot ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
+          git push -u origin HEAD
+          cd -
+
+      - name: Push public summary manifest to Website
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PUBLIC_REPO: ${{ env.PUBLIC_REPO }}
+          COMMIT_NAME: ${{ env.COMMIT_NAME }}
+          COMMIT_EMAIL: ${{ env.COMMIT_EMAIL }}
+          BACKUP_TOKEN: ${{ secrets.BACKUP_TOKEN }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "$COMMIT_NAME"
+          git config --global user.email "$COMMIT_EMAIL"
+          gh auth setup-git
+          tmp="$(mktemp -d)"
+          git clone "https://github.com/${DEST_ORG}/${PUBLIC_REPO}.git" "$tmp" || true
+          cd "$tmp"
+          if [ -z "$(git rev-parse --verify HEAD 2>/dev/null)" ]; then
+            git checkout -b main
+          fi
+          cp "$GITHUB_WORKSPACE/public-manifest/manifest.json" ./manifest.json
+          git add manifest.json
+          git commit -m "chore(manifest): public summary ${{ steps.stamp.outputs.tag }}" || echo "nothing to commit"
+          git push -u origin HEAD
+          cd -
+
+      - name: Prune releases beyond retention
+        env:
+          DEST_ORG: ${{ env.DEST_ORG }}
+          PRIVATE_REPO: ${{ env.PRIVATE_REPO }}
+          RETENTION: ${{ env.RETENTION }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          owner, repo = os.environ["DEST_ORG"], os.environ["PRIVATE_REPO"]
+          # Retention comes from secret BACKUP_RETENTION; fall back to 3 if
+          # unset, blank, or non-numeric.
+          raw = (os.environ.get("RETENTION") or "3").strip()
+          try:
+              retention = int(raw)
+              if retention < 1:
+                  raise ValueError
+          except (ValueError, TypeError):
+              print(f"[retention] '{raw}' is not a positive integer; falling back to 3.")
+              retention = 3
+
+          # gh release list --json does not expose createdAt on every gh version,
+          # so read releases straight from the REST API (created_at, tag_name).
+          data = subprocess.check_output(
+              ["gh", "api", f"repos/{owner}/{repo}/releases?per_page=100"],
+              text=True)
+          releases = json.loads(data)
+          # Only prune when there are strictly MORE than retention releases.
+          # At or below retention nothing is deleted so early snapshots survive.
+          if len(releases) <= retention:
+              print(f"releases={len(releases)} <= retention={retention}; nothing to prune.")
+              raise SystemExit(0)
+          # sort newest first by created_at
+          releases.sort(key=lambda r: r["created_at"], reverse=True)
+          old = releases[retention:]
+          for r in old:
+              tag = r["tag_name"]
+              print("pruning", tag)
+              subprocess.run(["gh", "release", "delete", tag,
+                              "--repo", f"{owner}/{repo}", "--yes"], check=False)
+          PY
