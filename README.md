@@ -13,16 +13,21 @@ organization (public + private), snapshots code and metadata, publishes
 versioned Releases, and keeps a public status page. If the primary
 organization fails, snapshots can be recovered by request.
 
+> Kernel does not promise "never lose data." It only promises: on the day the
+> house falls, the stone under your pillow opens, verifies, and can be poured
+> back. See [RESTORE.md](RESTORE.md) for the drill.
+
 **Production instance:** <https://kernel.linkest.org> — the live status page
 running on Linkest Foundation's own organization. Use it as a working
 reference for what this deployment looks like.
 
-This release ships four files at the repository root:
+This release ships five files at the repository root:
 
 | File | Purpose |
 |------|---------|
 | `backup.yml` | The daily backup GitHub Action (place it at `.github/workflows/backup.yml` in your chosen repo) |
 | `index.html` | The public, read-only backup status page (English only) |
+| `RESTORE.md` | Recovery runbook: verify, unpack, re-push full / shallow snapshots, re-import metadata, reconcile the manifest |
 | `LICENSE` | MIT license full text |
 | `README.md` | This guide |
 
@@ -49,7 +54,12 @@ This release ships four files at the repository root:
    one `.tar.gz` per repo; a private internal `manifest.json` to the
    private Backup repo; a public summary `manifest.json` to the public
    Website repo.
-5. **Retention** — keep the latest N releases, delete older ones.
+5. **Retention** — keep the latest N releases, delete older ones. The public
+   summary manifest tracks only the latest run (the status page needs no
+   history); the private internal manifest is archived per run inside its
+   matching Release asset, so reconciliation against an older snapshot still
+   has a ledger. Do not prune the private manifest history when pruning
+   Releases.
 
 ---
 
@@ -78,7 +88,11 @@ BACKUP_ORG/
 
 > If you do not want a separate Automation repo, put `backup.yml` in the public
 > Website repo instead. Do **not** run the workflow from the private Backup
-> repo: private repos have stricter Actions minutes limits.
+> repo: free Actions minutes are metered more tightly for private repos and
+> concurrency is limited, and outbound calls to `BACKUP_ORG` may also hit
+> org-level Actions policies or self-hosted runner restrictions. The
+> workflow repo must therefore be public; it holds only the workflow file,
+> never plaintext secrets (those live in encrypted repo secrets).
 
 ### Where to put backup.yml
 
@@ -98,11 +112,53 @@ Settings → Secrets and variables → Actions → Repository secrets:
 
 | Secret | Required | Description |
 |--------|----------|-------------|
-| `BACKUP_TOKEN` | yes | A personal access token. Either a classic PAT (`ghp_...`) or a fine-grained PAT (`github_pat_...`); do **not** mix the two styles. The preflight only checks that the token still authenticates (401 = expired / revoked / malformed); scope and permission level are yours to choose — grant whatever can read the source org and write the destination repos. |
+| `BACKUP_TOKEN` | yes | A personal access token. Either a classic PAT (`ghp_...`) or a fine-grained PAT (`github_pat_...`); do **not** mix the two styles. The preflight only checks that the token still authenticates (401 = expired / revoked / malformed); it does not validate scope. See [permissions](#backup_token-permissions) below. |
 | `BACKUP_TARGET_ORG` | yes | The source organization to enumerate and back up. Example: `MyOrg`. |
 | `BACKUP_ORG` | yes | The destination organization holding the Backup and Website repos. Keep it isolated from the source org so a source-org outage does not take the mirror down with it. Example: `MyOrg-Backup`. |
 | `BACKUP_PRIVATE_REPO` | yes | Private repo inside `BACKUP_ORG` storing the internal manifest and Release assets. Example: `Backup`. |
 | `BACKUP_PUBLIC_REPO` | yes | Public repo inside `BACKUP_ORG` storing the public summary manifest (served by the status page). Example: `Website`. |
+
+<a id="backup_token-permissions"></a>
+
+#### `BACKUP_TOKEN` permissions
+
+The token serves two roles: read everything from the source organization, and
+write to the destination organization. Create it with the minimum scope that
+covers both.
+
+**Read — source organization (`BACKUP_TARGET_ORG`):**
+
+- `repo` (full) — clone every public and private repository, read contents,
+  issues, pull requests, comments, reviews, commits, labels, milestones,
+  releases and assets, wiki, and attachments.
+- `read:org` — enumerate the organization, list teams, org webhooks, org
+  rulesets, and org-level Actions variables/secrets metadata.
+- `read:enterprise` — only if the source org sits under an enterprise and you
+  want enterprise-level settings mirrored; otherwise optional.
+
+**Write — destination organization (`BACKUP_ORG`):**
+
+- `repo` (full) — push the internal and public `manifest.json`, create and
+  delete Releases, and upload Release assets (the `.tar.gz` snapshots).
+- `workflow` — only if the destination repos themselves carry Actions
+  workflows that the token must touch; not required for the mirror itself.
+
+**Repo-level extras the workflow reads (non-fatal on 403):**
+
+- Branch protection, repository rulesets, environments and their
+  secrets/variables, deploy keys (public half only), collaborators, teams,
+  webhooks, and Actions permissions. Most of these need a token with
+  organization owner/admin scope; without it the endpoint returns 403 and the
+  workflow skips that item rather than failing.
+
+> Classic PAT: tick `repo`, `read:org` (and `read:enterprise` if needed).
+> Fine-grained PAT: resource owner = source org for read, destination org for
+> write; repository permissions — Contents: Read, Issues: Read, Pull
+> requests: Read, Discussions: Read, Releases: Read + Write, Metadata: Read,
+> Workflows: Read (source) / Write (destination); organization permissions —
+> Members: Read, Webhooks: Read, Administration: Read (optional, for org
+> settings). The token does **not** need to read secret plaintext values —
+> the platform never exposes those, and Kernel does not request them.
 
 ### Optional secrets
 
@@ -133,8 +189,10 @@ Settings → Secrets and variables → Actions → Repository variables:
 4. Trigger the workflow manually (`workflow_dispatch`) to verify; the daily
    02:00 UTC schedule then takes over.
 
-> Do not run the workflow from the private Backup repo: private repos have
-> stricter Actions minutes limits.
+> Do not run the workflow from the private Backup repo: free Actions minutes
+> are metered more tightly for private repos and concurrency is limited, and
+> outbound calls to `BACKUP_ORG` may also hit org-level Actions policies or
+> self-hosted runner restrictions.
 >
 > Org admin endpoints (org webhooks, teams, rulesets, org secrets/variables)
 > need owner/admin scope and will 403-skip without it (non-fatal).
@@ -155,7 +213,7 @@ Edit the `SITE_CONFIG` block at the top of the `<script>`:
 ```js
 const SITE_CONFIG = {
   siteName: "Projects Backup",            // top bar + browser tab title
-  logoUrl: "logo.svg",                    // logo image URL (relative path or https://)
+  logoUrl: "https://breadfish.linkest.org/Kernel.svg",  // hosted mark, CC BY-NC-SA 4.0, no trademark license — comply or replace
   recoveryEmail: "admin@example.com",     // "Request Recovery" mailto: target
   manifestUrl: "/manifest.json",          // public summary manifest path (same origin)
   copyrightHolder: "CrCLARE Studio",       // footer copyright holder
@@ -166,7 +224,7 @@ const SITE_CONFIG = {
 | Field | Meaning |
 |-------|---------|
 | `siteName` | Shown in the top bar and browser tab. |
-| `logoUrl` | Logo image URL used in the top bar and hero. Relative path (e.g. `logo.svg`) or full `https://` URL. |
+| `logoUrl` | Logo image URL used in the top bar and hero. Defaults to the hosted BreadFish Kernel mark (`https://breadfish.linkest.org/Kernel.svg`), provided for you under CC BY-NC-SA 4.0 with **no trademark license** — comply (non-commercial, share-alike, attribution) or replace with your own logo; set `""` for a text-only wordmark. |
 | `recoveryEmail` | Recovery mailbox; the "Request Recovery" button `mailto:` target. |
 | `manifestUrl` | Public summary manifest path served from this origin (read-only). |
 | `copyrightHolder` | Copyright holder printed in the footer. |
@@ -211,6 +269,16 @@ creation. The mirror cannot store them — keep your own secure copy:
 If any item above is lost, the disaster mirror cannot restore it. Rotate or
 reissue through the provider before they expire, and store copies in your own
 password manager or sealed vault.
+
+### Recovery drill
+
+A snapshot that has never been restored is a hypothesis, not a backup. Run a
+full restore drill at least once a month following [RESTORE.md](RESTORE.md):
+verify a snapshot's checksum, unpack it, re-push to a throwaway org, re-import
+metadata, and reconcile the repo count against the private manifest. Record
+the result (date, snapshot tag, repos restored, failures) in a `restore-log.json`
+and surface the last drill date on the status page. A mirror that has never
+been drilled should not be advertised as recoverable.
 
 ---
 
